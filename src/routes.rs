@@ -143,7 +143,7 @@ pub async fn post_join(
     Ok((
         axum::response::AppendHeaders([(
             axum::http::header::SET_COOKIE,
-            format!("user={}; Path=/", player_id.0),
+            format!("user={}; Path=/; HttpOnly; SameSite=Strict", player_id.0),
         )]),
         axum::response::Redirect::to(&format!("/room/{}", room_code)),
     ))
@@ -168,8 +168,12 @@ pub async fn post_create_room(
 
     let player_id = gen_id();
 
-    let song_provider =
-        SongProvider::from_any_url(state.spotify_client.clone(), &form.playlist).await.unwrap();
+    let song_provider = SongProvider::from_any_url(state.spotify_client.clone(), &form.playlist)
+        .await
+        .map_err(|e| {
+            log::warn!("invalid playlist URL '{}': {}", form.playlist, e);
+            axum::response::Redirect::to("/create-room.html")
+        })?;
 
     let new_room = Room {
         name: form.room_name,
@@ -203,7 +207,7 @@ pub async fn post_create_room(
     Ok((
         axum::response::AppendHeaders([(
             axum::http::header::SET_COOKIE,
-            format!("user={}; Path=/", player_id.0),
+            format!("user={}; Path=/; HttpOnly; SameSite=Strict", player_id.0),
         )]),
         axum::response::Redirect::to(&format!("/room/{}", new_room_id)),
     ))
@@ -225,7 +229,10 @@ fn get_or_post_room(
     let player_id = cookies
         .get("user")
         .ok_or_else(|| axum::response::Redirect::to(&format!("/join/{}", room_id)))?;
-    let player_id = PlayerId(player_id.parse().unwrap());
+    let player_id = player_id
+        .parse()
+        .map(PlayerId)
+        .map_err(|_| axum::response::Redirect::to(&format!("/join/{}", room_id)))?;
     let room = state
         .rooms
         .lock()
@@ -283,36 +290,63 @@ pub async fn get_room_ws(
     axum::extract::Path(room_id): axum::extract::Path<u32>,
     axum::extract::TypedHeader(cookies): axum::extract::TypedHeader<axum::headers::Cookie>,
     ws: axum::extract::WebSocketUpgrade,
-) -> impl axum::response::IntoResponse {
-    let player_id = PlayerId(cookies.get("user").unwrap().parse().unwrap());
-    let room = state.rooms.lock().get(&room_id).unwrap().clone();
-    log::info!("User {} connected via websocket to room {}", player_id.0, room_id);
+) -> Result<impl axum::response::IntoResponse, axum::http::StatusCode> {
+    let player_id = cookies
+        .get("user")
+        .and_then(|v| v.parse().ok())
+        .map(PlayerId)
+        .ok_or(axum::http::StatusCode::BAD_REQUEST)?;
+    let room = state
+        .rooms
+        .lock()
+        .get(&room_id)
+        .ok_or(axum::http::StatusCode::NOT_FOUND)?
+        .clone();
 
-    ws.on_upgrade(move |ws| async move {
+    if !room.lock().players.iter().any(|p| p.id == player_id) {
+        return Err(axum::http::StatusCode::FORBIDDEN);
+    }
+
+    log::info!("User {} connected via websocket to room {}", player_id.0, room_id);
+    Ok(ws.on_upgrade(move |ws| async move {
         websocket_connect(room, player_id, std::sync::Arc::new(WebSocket::new(ws))).await;
-    })
+    }))
 }
 
 pub async fn get_song(
     axum::extract::State(state): axum::extract::State<std::sync::Arc<State>>,
     axum::extract::Path((_player_id, room_id, _random)): axum::extract::Path<(u64, u32, u64)>,
     axum::extract::TypedHeader(cookies): axum::extract::TypedHeader<axum::headers::Cookie>,
-) -> impl axum::response::IntoResponse {
-    let player_id = PlayerId(cookies.get("user").unwrap().parse().unwrap());
-    let room = state.rooms.lock().get(&room_id).unwrap().clone();
+) -> Result<Vec<u8>, axum::http::StatusCode> {
+    let player_id = cookies
+        .get("user")
+        .and_then(|v| v.parse().ok())
+        .map(PlayerId)
+        .ok_or(axum::http::StatusCode::BAD_REQUEST)?;
+    let room = state
+        .rooms
+        .lock()
+        .get(&room_id)
+        .ok_or(axum::http::StatusCode::NOT_FOUND)?
+        .clone();
 
     let room = room.lock();
 
     if !room.players.iter().any(|p| p.id == player_id) {
-        return Err(axum::http::StatusCode::UNAUTHORIZED);
+        return Err(axum::http::StatusCode::FORBIDDEN);
     }
-    Ok(room.current_song.as_ref().unwrap().audio.clone())
+    room.current_song.as_ref().map(|s| s.audio.clone()).ok_or(axum::http::StatusCode::NOT_FOUND)
 }
 
 pub async fn fallback(uri: axum::http::Uri) -> impl axum::response::IntoResponse {
     let mut path = uri.path().to_string();
     if path == "/" {
         path = "/index.html".to_string();
+    }
+
+    // Reject any path that could escape the frontend/ directory
+    if path.split('/').any(|segment| segment == ".." || segment == ".") {
+        return Err(axum::response::Redirect::to("https://guessthesong.io/"));
     }
 
     if let Ok(file) = tokio::fs::read_to_string(format!("frontend{}", &path)).await {

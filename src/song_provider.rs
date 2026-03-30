@@ -135,7 +135,10 @@ impl SongProvider {
             let playlist_id = captures.get(1).expect("impossible").as_str();
             return Ok(Self::from_spotify_playlist(client, playlist_id).await?);
         }
-        if url.contains("youtube.com") {
+        static YOUTUBE_URL_REGEX: Lazy<regex::Regex> = Lazy::new(|| {
+            regex::Regex::new(r"^https://(?:www\.)?youtube\.com/playlist\?").expect("impossible")
+        });
+        if YOUTUBE_URL_REGEX.is_match(url) {
             return Ok(Self::from_youtube_playlist(url).await?);
         }
         Err(format!("invalid URL: {}", url).into())
@@ -160,6 +163,7 @@ impl SongProvider {
         let output = tokio::process::Command::new("yt-dlp")
             .arg("--dump-json")
             .arg("--flat-playlist")
+            .arg("--") // prevents URL from being interpreted as a flag
             .arg(url)
             .output()
             .await?;

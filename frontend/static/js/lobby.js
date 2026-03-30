@@ -236,8 +236,11 @@ document.addEventListener('DOMContentLoaded', () => {
                 }
                 span_username.style.color = generateColourFromUUID(data.uuid);
 
-                // HTML to append
-                p.innerHTML += span_username.outerHTML + ": " + msg + br.outerHTML + span_timestamp.outerHTML;
+                // HTML to append — use DOM methods to avoid XSS via msg
+                p.appendChild(span_username);
+                p.appendChild(document.createTextNode(': ' + msg));
+                p.appendChild(br);
+                p.appendChild(span_timestamp);
                 document.querySelector('#display-message-section').append(p);
             }
             scrollDownChatWindow();

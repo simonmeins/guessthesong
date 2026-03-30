@@ -94,7 +94,7 @@ impl Room {
     pub fn player_state_msg(&self) -> SendEvent {
         SendEvent::PlayerData {
             payload: self.players.iter().map(|p| p.to_player_data()).collect(),
-            owner: self.players.first().unwrap().id,
+            owner: self.players.first().map(|p| p.id).unwrap_or(PlayerId(0)),
         }
     }
 }

@@ -117,7 +117,11 @@ fn title_matches(title: &str, input: &str) -> bool {
 }
 
 fn points_for_guessing_now(room: &Room) -> u32 {
-    let guess_time = (std::time::Instant::now() - room.round_start_time.unwrap()).as_secs_f32();
+    let Some(round_start_time) = room.round_start_time else {
+        // Guessed during the pre-round countdown; award minimum points
+        return 100 + 25;
+    };
+    let guess_time = (std::time::Instant::now() - round_start_time).as_secs_f32();
     let how_many_others_have_already_guessed =
         room.players.iter().filter(|p| p.guessed.is_some()).count();
     let hints_left = ((room.round_time_secs as f32 - guess_time) / 10.0) as u32;
@@ -156,8 +160,10 @@ async fn websocket_event(
 
             if let Some(current_song) = &room.current_song {
                 if title_matches(&current_song.title, &msg) {
-                    room.players.iter_mut().find(|p| p.id == player_id).unwrap().guessed =
-                        Some(points_for_guessing_now(&room));
+                    let pts = points_for_guessing_now(&room);
+                    if let Some(player) = room.players.iter_mut().find(|p| p.id == player_id) {
+                        player.guessed = Some(pts);
+                    }
 
                     // Make the user icon light up green
                     room.send_all(&room.player_state_msg());
@@ -166,17 +172,25 @@ async fn websocket_event(
                 }
             }
 
-            let player = room.players.iter().find(|p| p.id == player_id).unwrap();
-            room.send_all(&SendEvent::Chat {
-                r#type: "message".into(),
-                uuid: player.id,
-                username: player.name.clone(),
-                msg,
+            let chat_event = room.players.iter().find(|p| p.id == player_id).map(|player| {
+                SendEvent::Chat {
+                    r#type: "message".into(),
+                    uuid: player.id,
+                    username: player.name.clone(),
+                    msg,
+                }
             });
+            if let Some(event) = chat_event {
+                room.send_all(&event);
+            }
         }
         ReceiveEvent::StartGame => {
             let mut room = room_arc.lock();
 
+            // Only the room owner may start the game
+            if room.players.first().map(|p| p.id) != Some(player_id) {
+                return;
+            }
             room.send_all(&SendEvent::StartGame);
             room.state = RoomState::WaitingForReconnect;
             // Everyone will reconnect now
@@ -184,7 +198,9 @@ async fn websocket_event(
         ReceiveEvent::AudioLoaded => {
             let mut room = room_arc.lock();
 
-            room.players.iter_mut().find(|p| p.id == player_id).unwrap().loaded = true;
+            if let Some(player) = room.players.iter_mut().find(|p| p.id == player_id) {
+                player.loaded = true;
+            }
             // room.send_all(&room.player_state_msg());
             if room.players.iter().all(|p| p.loaded) && room.state == RoomState::WaitingForLoaded {
                 let room_arc = room_arc.clone();
@@ -198,12 +214,24 @@ async fn websocket_event(
             room.send_all(&SendEvent::PlayerTyping { uuid: player_id, typing });
         }
         ReceiveEvent::SkipRound => {
-            room_arc.lock().round_task = None; // aborts round task
+            {
+                let mut room = room_arc.lock();
+
+                // Only the room owner may skip a round
+                if room.players.first().map(|p| p.id) != Some(player_id) {
+                    return;
+                }
+                room.round_task = None; // aborts round task
+            }
             finalize_round_and_kick_off_next_maybe(&room_arc).await;
         }
         ReceiveEvent::StopGame => {
             let mut room = room_arc.lock();
 
+            // Only the room owner may stop the game
+            if room.players.first().map(|p| p.id) != Some(player_id) {
+                return;
+            }
             room.round_task = None; // aborts round task
             room.send_all(&SendEvent::GameKilled);
             room.send_all(&SendEvent::GameReload);
@@ -246,12 +274,13 @@ pub async fn websocket_connect(
             let room = room_arc.lock();
 
             // Notify newly joined player about all existing players
-            let new_player = room.players.iter().find(|p| p.id == player_id).unwrap();
-            for player in &room.players {
-                new_player.send(&SendEvent::Join {
-                    message: player.name.clone(),
-                    payload: Box::new(room.player_state_msg()),
-                });
+            if let Some(new_player) = room.players.iter().find(|p| p.id == player_id) {
+                for player in &room.players {
+                    new_player.send(&SendEvent::Join {
+                        message: player.name.clone(),
+                        payload: Box::new(room.player_state_msg()),
+                    });
+                }
             }
         }
         RoomState::WaitingForReconnect => {
@@ -279,7 +308,9 @@ pub async fn websocket_connect(
             room.send_all(&room.player_state_msg());
             room.send_all(&SendEvent::ResumeAudio);
             // Due to ResumeAudio, the client won't send a loaded confirmation
-            room.players.iter_mut().find(|p| p.id == player_id).unwrap().loaded = true;
+            if let Some(player) = room.players.iter_mut().find(|p| p.id == player_id) {
+                player.loaded = true;
+            }
         }
     }
 
